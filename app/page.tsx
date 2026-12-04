@@ -1,341 +1,533 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import Sidebar from '@/src/components/Sidebar';
-import Header from '@/src/components/Header';
-import Footer from '@/src/components/Footer';
-import LoginView from '@/src/components/LoginView';
-import DashboardView from '@/src/components/DashboardView';
-import PosView from '@/src/components/PosView';
-import MedicinesView from '@/src/components/MedicinesView';
-import InventoryView from '@/src/components/InventoryView';
-import SuppliersView from '@/src/components/SuppliersView';
-import ReportsView from '@/src/components/ReportsView';
-import SettingsView from '@/src/components/SettingsView';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Loader2, ShieldCheck } from 'lucide-react';
+import { Sidebar } from '../src/components/layout/Sidebar';
+import { TopNav } from '../src/components/layout/TopNav';
+import { AdminLoginScreen, AuthenticatedAdminUser } from '../src/components/auth/AdminLoginScreen';
+import { DashboardModule } from '../src/components/modules/DashboardModule';
+import { SupplierManagementModule } from '../src/components/modules/SupplierManagementModule';
+import { EmployeeManagementModule } from '../src/components/modules/EmployeeManagementModule';
+import { MedicineInventoryModule } from '../src/components/modules/MedicineInventoryModule';
+import { StockMovementsModule } from '../src/components/modules/StockMovementsModule';
+import { ReportsModule } from '../src/components/modules/ReportsModule';
+import { PharmacyService } from '../src/services/pharmacyService';
+import { mapSanityStockMovements } from '../src/lib/stockMovements';
+import { mapSanityMedicines } from '../src/lib/medicineAlerts';
+import {
+  authenticatedFetch,
+  signOutFirebase,
+  subscribeToAuthChanges,
+  waitForFirebaseAuthReady,
+} from '../src/lib/firebaseClient';
+import { 
+  ModuleType, 
+  Supplier, 
+  Employee, 
+  MedicineBatchItem, 
+  StockMovement, 
+  SystemNotification, 
+  DashboardStats 
+} from '../src/types/pharmacy';
 
-import { initialMedicines, initialSuppliers, initialSales, initialSettings } from '@/src/data/initialData';
-import { Medicine, Supplier, Sale, PharmacySettings } from '@/src/types/pharmacy';
-import { Bell, X, ShieldAlert, AlertTriangle } from 'lucide-react';
+const EMPTY_STATS: DashboardStats = {
+  totalSuppliers: 0,
+  totalEmployees: 0,
+  totalMedicines: 0,
+  totalInventoryStock: 0,
+  lowStockCount: 0,
+  nearExpiryCount: 0,
+  expiredCount: 0,
+  totalInventoryValueLKR: 0,
+};
 
-export default function Page() {
-  const [currentTab, setCurrentTab] = useState<string>('dashboard');
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(true);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
-  const [showNotificationsModal, setShowNotificationsModal] = useState<boolean>(false);
+type AuthStatus = 'checking' | 'unauthenticated' | 'authenticated';
 
-  // Persistent state with localStorage
-  const [medicines, setMedicines] = useState<Medicine[]>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('edgrow_pharmacy_medicines');
-      if (saved) {
-        try { return JSON.parse(saved); } catch (e) { console.error(e); }
-      }
-    }
-    return initialMedicines;
-  });
+export default function PharmacyDashboardPage() {
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
+  const [adminUser, setAdminUser] = useState<AuthenticatedAdminUser | null>(null);
+  const [setupRequired, setSetupRequired] = useState<boolean>(false);
+  const [setupMessage, setSetupMessage] = useState<string | undefined>(undefined);
+  const [missingVars, setMissingVars] = useState<string[]>([]);
+  const [setupCode, setSetupCode] = useState<string | undefined>(undefined);
+  const [initialAccessDenied, setInitialAccessDenied] = useState<string | null>(null);
+  const [initialSessionNotice, setInitialSessionNotice] = useState<string | null>(null);
+  const [signOutBusy, setSignOutBusy] = useState<boolean>(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
 
-  const [suppliers, setSuppliers] = useState<Supplier[]>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('edgrow_pharmacy_suppliers');
-      if (saved) {
-        try { return JSON.parse(saved); } catch (e) { console.error(e); }
-      }
-    }
-    return initialSuppliers;
-  });
+  const authActiveRef = useRef<boolean>(false);
 
-  const [sales, setSales] = useState<Sale[]>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('edgrow_pharmacy_sales');
-      if (saved) {
-        try { return JSON.parse(saved); } catch (e) { console.error(e); }
-      }
-    }
-    return initialSales;
-  });
+  const [currentModule, setCurrentModule] = useState<ModuleType>('dashboard');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
-  const [settings, setSettings] = useState<PharmacySettings>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('edgrow_pharmacy_settings');
-      if (saved) {
-        try { return JSON.parse(saved); } catch (e) { console.error(e); }
-      }
-    }
-    return initialSettings;
-  });
+  // Deterministic SSR-safe initial states (prevents localStorage hydration mismatch)
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [medicineBatches, setMedicineBatches] = useState<MedicineBatchItem[]>([]);
+  const [movements, setMovements] = useState<StockMovement[]>([]);
+  const [notifications, setNotifications] = useState<SystemNotification[]>([]);
+  const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
 
+  const clearInMemoryData = useCallback(() => {
+    PharmacyService.clearCachedData();
+    setSuppliers([]);
+    setEmployees([]);
+    setMedicineBatches([]);
+    setMovements([]);
+    setNotifications([]);
+    setStats(EMPTY_STATS);
+  }, []);
+
+  const loadData = useCallback(() => {
+    setSuppliers(PharmacyService.getSuppliers());
+    setEmployees(PharmacyService.getEmployees());
+    setMedicineBatches(PharmacyService.getMedicineBatches());
+    setMovements(PharmacyService.getStockMovements());
+    setNotifications(PharmacyService.getNotifications());
+    setStats(PharmacyService.getDashboardStats());
+  }, []);
+
+  const handleAuthExpired = useCallback(
+    (notice?: string) => {
+      authActiveRef.current = false;
+      clearInMemoryData();
+      setAdminUser(null);
+      setAuthStatus('unauthenticated');
+      setInitialAccessDenied(null);
+      setInitialSessionNotice(
+        notice || 'Your administrator authentication is no longer valid. Please sign in again.'
+      );
+      setSignOutError(null);
+      signOutFirebase().catch(() => {});
+    },
+    [clearInMemoryData]
+  );
+
+  // Restore Firebase client auth state on load/refresh, check server config, and verify ID token
   useEffect(() => {
-    localStorage.setItem('edgrow_pharmacy_medicines', JSON.stringify(medicines));
-  }, [medicines]);
+    let cancelled = false;
+    let unsubscribe = () => {};
 
+    (async () => {
+      try {
+        const restoredUser = await waitForFirebaseAuthReady();
+        if (cancelled) return;
+
+        let res: Response;
+        if (restoredUser) {
+          const token = await restoredUser.getIdToken(false);
+          res = await fetch('/api/auth/verify', {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          });
+          if (res.status === 401) {
+            const refreshedToken = await restoredUser.getIdToken(true);
+            res = await fetch('/api/auth/verify', {
+              headers: { Authorization: `Bearer ${refreshedToken}` },
+              cache: 'no-store',
+            });
+          }
+        } else {
+          res = await fetch('/api/auth/verify', { cache: 'no-store' });
+        }
+
+        const data = await res.json().catch(() => null);
+        if (cancelled) return;
+
+        if (res.ok && data?.authenticated && data?.user) {
+          authActiveRef.current = true;
+          setSetupRequired(false);
+          setSetupMessage(undefined);
+          setMissingVars([]);
+          setSetupCode(undefined);
+          setInitialAccessDenied(null);
+          setInitialSessionNotice(null);
+          setAdminUser(data.user);
+          setAuthStatus('authenticated');
+        } else {
+          if (restoredUser) {
+            await signOutFirebase();
+          }
+          authActiveRef.current = false;
+          clearInMemoryData();
+          setAdminUser(null);
+          setAuthStatus('unauthenticated');
+          setSetupRequired(Boolean(data?.setupRequired));
+          setSetupMessage(data?.setupMessage);
+          setMissingVars(Array.isArray(data?.missingVars) ? data.missingVars : []);
+          setSetupCode(typeof data?.code === 'string' ? data.code : undefined);
+
+          if (res.status === 403) {
+            setInitialAccessDenied(data?.error || 'Access denied: Unauthorized account.');
+          } else if (
+            !data?.setupRequired &&
+            data?.code &&
+            data.code !== 'MISSING_TOKEN'
+          ) {
+            setInitialSessionNotice(data?.error || null);
+          }
+        }
+
+        unsubscribe = subscribeToAuthChanges((currentUser) => {
+          if (cancelled) return;
+          if (!currentUser && authActiveRef.current) {
+            authActiveRef.current = false;
+            clearInMemoryData();
+            setAdminUser(null);
+            setAuthStatus('unauthenticated');
+            setInitialSessionNotice('You have been signed out.');
+          }
+        });
+      } catch {
+        if (cancelled) return;
+        authActiveRef.current = false;
+        clearInMemoryData();
+        setAdminUser(null);
+        setAuthStatus('unauthenticated');
+        setInitialSessionNotice('Unable to verify authentication with server. Please try signing in.');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [clearInMemoryData]);
+
+  // Load cached local data and sync with protected Sanity endpoints ONLY when authenticated
   useEffect(() => {
-    localStorage.setItem('edgrow_pharmacy_suppliers', JSON.stringify(suppliers));
-  }, [suppliers]);
+    if (authStatus !== 'authenticated') {
+      return;
+    }
 
-  useEffect(() => {
-    localStorage.setItem('edgrow_pharmacy_sales', JSON.stringify(sales));
-  }, [sales]);
+    let cancelled = false;
+    authActiveRef.current = true;
 
-  useEffect(() => {
-    localStorage.setItem('edgrow_pharmacy_settings', JSON.stringify(settings));
-  }, [settings]);
+    Promise.resolve().then(() => {
+      if (!cancelled && authActiveRef.current) {
+        loadData();
+      }
+    });
 
-  // Alert counts
-  const lowStockCount = medicines.filter(m => m.stock <= settings.lowStockThreshold).length;
-  const today = new Date();
-  const expiredCount = medicines.filter(m => {
-    const exp = new Date(m.expiryDate);
-    return (exp.getTime() - today.getTime()) < 0;
-  }).length;
+    const handleProtectedResponse = async (res: Response) => {
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        const errCode = typeof errData?.code === 'string' ? errData.code : '';
+        const isSanityError =
+          errCode === 'SANITY_CONFIG_MISSING' ||
+          errCode === 'SANITY_WRITE_CONFIG_MISSING' ||
+          errCode === 'SANITY_UPSTREAM_ERROR' ||
+          errCode === 'SANITY_CONFLICT';
 
-  // Handlers
-  const handleAddMedicine = (newMed: Medicine) => {
-    setMedicines(prev => [newMed, ...prev]);
+        if (
+          !isSanityError &&
+          (res.status === 401 || res.status === 403 || res.status === 503)
+        ) {
+          if (!cancelled) {
+            if (res.status === 503) {
+              setSetupRequired(true);
+              setSetupMessage(errData?.error);
+            }
+            handleAuthExpired(errData?.error);
+          }
+        }
+        return null;
+      }
+      return res.json();
+    };
+
+    authenticatedFetch('/api/sanity/suppliers')
+      .then(handleProtectedResponse)
+      .then((records: any[] | null) => {
+        if (cancelled || !authActiveRef.current) return;
+        if (Array.isArray(records)) {
+          const cleanField = (val: any) => {
+            if (val === null || val === undefined) return 'Not provided';
+            const s = String(val).trim();
+            return s.length > 0 ? s : 'Not provided';
+          };
+
+          const mapped: Supplier[] = records.map((item: any, index: number) => ({
+            supplierId: item.supplierId && String(item.supplierId).trim() ? String(item.supplierId).trim() : (item._id || `SUP00${index + 1}`),
+            companyName: item.companyName && String(item.companyName).trim() ? String(item.companyName).trim() : 'Unnamed Supplier',
+            contactPerson: cleanField(item.contactPerson),
+            phone: cleanField(item.phone),
+            email: cleanField(item.email),
+            address: cleanField(item.address),
+            status: item.status && String(item.status).toLowerCase() === 'inactive' ? 'inactive' : 'active',
+            _id: item._id,
+            _rev: item._rev
+          }));
+          PharmacyService.saveSuppliers(mapped);
+          setSuppliers(mapped);
+          setStats(PharmacyService.getDashboardStats());
+        }
+      })
+      .catch(() => {});
+
+    authenticatedFetch('/api/sanity/employees')
+      .then(handleProtectedResponse)
+      .then((records: any[] | null) => {
+        if (cancelled || !authActiveRef.current) return;
+        if (Array.isArray(records)) {
+          const cleanField = (val: any) => {
+            if (val === null || val === undefined) return 'Not provided';
+            const s = String(val).trim();
+            return s.length > 0 ? s : 'Not provided';
+          };
+
+          const normalizeStatus = (raw: unknown): Employee['status'] => {
+            const s = String(raw || '').trim().toLowerCase().replace(/[_-]+/g, ' ');
+            if (s === 'on leave' || s === 'onleave') return 'On Leave';
+            if (s === 'inactive') return 'Inactive';
+            return 'Active';
+          };
+
+          const mappedEmps: Employee[] = records.map((item: any, index: number) => {
+            const orgTypeRaw = cleanField(item.organizationType).toLowerCase();
+            const isSupplierOrg = orgTypeRaw.includes('supplier');
+            const orgType = isSupplierOrg ? 'Supplier' : 'Pharmacy';
+            
+            let supplierName = undefined;
+            let supplierId = undefined;
+            if (isSupplierOrg && item.supplierDetails) {
+              supplierName = item.supplierDetails.companyName || undefined;
+              supplierId = item.supplierDetails.supplierId || item.supplierDetails._id || undefined;
+            } else if (isSupplierOrg && item.relatedSupplier?._ref) {
+              supplierId = item.relatedSupplier._ref;
+            }
+
+            return {
+              id: item.employeeId && String(item.employeeId).trim() ? String(item.employeeId).trim() : (item._id || `EMP00${index + 1}`),
+              name: item.fullName && String(item.fullName).trim() ? String(item.fullName).trim() : 'Unnamed Staff',
+              email: cleanField(item.email),
+              phone: cleanField(item.phone),
+              role: cleanField(item.designation),
+              shift: 'General (09:00 - 17:00)',
+              status: normalizeStatus(item.status),
+              hireDate: cleanField(item.joiningDate),
+              organizationType: orgType,
+              supplierId,
+              supplierName,
+              relatedSupplier: item.relatedSupplier,
+              supplierDetails: item.supplierDetails,
+              _id: item._id,
+              _rev: item._rev
+            };
+          });
+
+          PharmacyService.saveEmployees(mappedEmps);
+          setEmployees(mappedEmps);
+          setStats(PharmacyService.getDashboardStats());
+        }
+      })
+      .catch(() => {});
+
+    authenticatedFetch('/api/sanity/medicines')
+      .then(handleProtectedResponse)
+      .then((records: any[] | null) => {
+        if (cancelled || !authActiveRef.current) return;
+        if (Array.isArray(records)) {
+          const mappedMeds = mapSanityMedicines(records);
+          PharmacyService.saveMedicineBatches(mappedMeds);
+          setMedicineBatches(mappedMeds);
+          setStats(PharmacyService.getDashboardStats());
+        }
+      })
+      .catch(() => {});
+
+    authenticatedFetch('/api/sanity/stock-movements')
+      .then(handleProtectedResponse)
+      .then((records: any[] | null) => {
+        if (cancelled || !authActiveRef.current) return;
+        if (Array.isArray(records)) {
+          const mappedMovements = mapSanityStockMovements(records);
+          PharmacyService.saveStockMovements(mappedMovements);
+          setMovements(mappedMovements);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, loadData, handleAuthExpired]);
+
+  const handleAuthenticated = (user: AuthenticatedAdminUser) => {
+    authActiveRef.current = true;
+    setAdminUser(user);
+    setSetupRequired(false);
+    setSetupMessage(undefined);
+    setMissingVars([]);
+    setSetupCode(undefined);
+    setInitialAccessDenied(null);
+    setInitialSessionNotice(null);
+    setSignOutError(null);
+    setAuthStatus('authenticated');
   };
 
-  const handleUpdateMedicine = (updated: Medicine) => {
-    setMedicines(prev => prev.map(m => m.id === updated.id ? updated : m));
+  const handleSignOut = async () => {
+    setSignOutBusy(true);
+    setSignOutError(null);
+
+    try {
+      await signOutFirebase();
+      authActiveRef.current = false;
+      clearInMemoryData();
+      setAdminUser(null);
+      setAuthStatus('unauthenticated');
+      setInitialAccessDenied(null);
+      setInitialSessionNotice('You have been signed out.');
+    } catch {
+      setSignOutError('Unable to complete sign out. Please try again.');
+    } finally {
+      setSignOutBusy(false);
+    }
   };
 
-  const handleDeleteMedicine = (id: string) => {
-    setMedicines(prev => prev.filter(m => m.id !== id));
+  const handleMarkNotificationRead = (id: string) => {
+    PharmacyService.markNotificationRead(id);
+    loadData();
   };
 
-  const handleCompleteSale = (newSale: Sale, updatedMedicines: Medicine[]) => {
-    setSales(prev => [newSale, ...prev]);
-    setMedicines(updatedMedicines);
+  const getModuleTitle = (mod: ModuleType): string => {
+    switch (mod) {
+      case 'dashboard': return 'Dashboard Overview';
+      case 'suppliers': return 'Supplier Management';
+      case 'employees': return 'Employee Management';
+      case 'medicines': return 'Medicine Catalog & Inventory';
+      case 'inventory': return 'Inventory Batches & Stock';
+      case 'movements': return 'Stock Movements & Audit';
+      case 'reports': return 'Reports & Analytics';
+      default: return 'Pharmacy System';
+    }
   };
 
-  const handleAddSupplier = (sup: Supplier) => {
-    setSuppliers(prev => [sup, ...prev]);
-  };
-
-  const handleUpdateSupplier = (sup: Supplier) => {
-    setSuppliers(prev => prev.map(s => s.id === sup.id ? sup : s));
-  };
-
-  const handleDeleteSupplier = (id: string) => {
-    setSuppliers(prev => prev.filter(s => s.id !== id));
-  };
-
-  // If on login view
-  if (currentTab === 'login' || !isLoggedIn) {
+  if (authStatus === 'checking') {
     return (
-      <LoginView
-        settings={settings}
-        onLoginSuccess={() => {
-          setIsLoggedIn(true);
-          setCurrentTab('dashboard');
-        }}
+      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6 text-white">
+        <div className="w-12 h-12 rounded-2xl bg-emerald-600 flex items-center justify-center shadow-lg shadow-emerald-950/50 mb-4">
+          <ShieldCheck className="w-6 h-6 text-white" />
+        </div>
+        <div className="flex items-center gap-2.5 text-sm font-semibold text-slate-200">
+          <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+          <span>Verifying administrator authentication...</span>
+        </div>
+        <p className="text-xs text-slate-400 mt-1.5">RxCare Pharmacy Management System</p>
+      </div>
+    );
+  }
+
+  if (authStatus !== 'authenticated' || !adminUser) {
+    return (
+      <AdminLoginScreen
+        setupRequired={setupRequired}
+        setupMessage={setupMessage}
+        missingVars={missingVars}
+        setupCode={setupCode}
+        initialAccessDenied={initialAccessDenied}
+        initialSessionNotice={initialSessionNotice}
+        onAuthenticated={handleAuthenticated}
       />
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col font-sans">
-      <div className="flex flex-1 overflow-hidden">
-        {/* Sidebar */}
+    <div className="flex h-screen bg-slate-100 overflow-hidden font-sans antialiased text-slate-800">
+      {/* Desktop Sidebar */}
+      <div className="hidden md:flex shrink-0">
         <Sidebar
-          currentTab={currentTab}
-          setCurrentTab={setCurrentTab}
-          settings={settings}
-          isLoggedIn={isLoggedIn}
-          setIsLoggedIn={setIsLoggedIn}
-          lowStockCount={lowStockCount}
+          currentModule={currentModule}
+          onSelectModule={setCurrentModule}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
         />
-
-        {/* Mobile Navigation Drawer */}
-        {mobileMenuOpen && (
-          <div className="fixed inset-0 bg-black/60 z-50 flex md:hidden">
-            <div className="w-64 bg-slate-900 text-white p-6 flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between mb-6">
-                  <h3 className="font-bold text-base">{settings.pharmacyName}</h3>
-                  <button onClick={() => setMobileMenuOpen(false)} className="p-1 text-slate-400">
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-                <nav className="space-y-2">
-                  {[
-                    { id: 'dashboard', label: 'Dashboard' },
-                    { id: 'pos', label: 'POS Billing' },
-                    { id: 'medicines', label: 'Medicines' },
-                    { id: 'inventory', label: 'Inventory' },
-                    { id: 'suppliers', label: 'Suppliers' },
-                    { id: 'reports', label: 'Sales Reports' },
-                    { id: 'settings', label: 'Settings' },
-                  ].map(item => (
-                    <button
-                      key={item.id}
-                      onClick={() => {
-                        setCurrentTab(item.id);
-                        setMobileMenuOpen(false);
-                      }}
-                      className={`w-full text-left px-4 py-2.5 rounded-xl text-xs font-medium ${
-                        currentTab === item.id ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:bg-slate-800'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </nav>
-              </div>
-              <button
-                onClick={() => {
-                  setIsLoggedIn(false);
-                  setMobileMenuOpen(false);
-                }}
-                className="w-full py-2.5 bg-red-600/20 text-red-400 rounded-xl text-xs font-semibold"
-              >
-                Logout
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Main Content Area */}
-        <div className="flex-1 flex flex-col overflow-hidden">
-          <Header
-            currentTab={currentTab}
-            settings={settings}
-            lowStockCount={lowStockCount}
-            expiredCount={expiredCount}
-            onOpenNotifications={() => setShowNotificationsModal(true)}
-            onMobileMenuToggle={() => setMobileMenuOpen(true)}
-          />
-
-          <main className="flex-1 overflow-y-auto p-6 lg:p-8">
-            <div className="max-w-7xl mx-auto w-full">
-              {currentTab === 'dashboard' && (
-                <DashboardView
-                  medicines={medicines}
-                  sales={sales}
-                  suppliers={suppliers}
-                  settings={settings}
-                  onNavigate={setCurrentTab}
-                />
-              )}
-
-              {currentTab === 'pos' && (
-                <PosView
-                  medicines={medicines}
-                  settings={settings}
-                  onCompleteSale={handleCompleteSale}
-                />
-              )}
-
-              {currentTab === 'medicines' && (
-                <MedicinesView
-                  medicines={medicines}
-                  settings={settings}
-                  onAddMedicine={handleAddMedicine}
-                  onUpdateMedicine={handleUpdateMedicine}
-                  onDeleteMedicine={handleDeleteMedicine}
-                />
-              )}
-
-              {currentTab === 'inventory' && (
-                <InventoryView
-                  medicines={medicines}
-                  settings={settings}
-                  onUpdateMedicine={handleUpdateMedicine}
-                />
-              )}
-
-              {currentTab === 'suppliers' && (
-                <SuppliersView
-                  suppliers={suppliers}
-                  settings={settings}
-                  onAddSupplier={handleAddSupplier}
-                  onUpdateSupplier={handleUpdateSupplier}
-                  onDeleteSupplier={handleDeleteSupplier}
-                />
-              )}
-
-              {currentTab === 'reports' && (
-                <ReportsView
-                  sales={sales}
-                  settings={settings}
-                />
-              )}
-
-              {currentTab === 'settings' && (
-                <SettingsView
-                  settings={settings}
-                  onUpdateSettings={setSettings}
-                />
-              )}
-            </div>
-          </main>
-
-          <Footer />
-        </div>
       </div>
 
-      {/* Notifications Modal */}
-      {showNotificationsModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-md w-full p-6 shadow-2xl relative animate-in fade-in">
-            <button
-              onClick={() => setShowNotificationsModal(false)}
-              className="absolute top-4 right-4 p-2 text-slate-400 hover:text-slate-600 rounded-full"
-            >
-              <X className="w-5 h-5" />
-            </button>
-
-            <div className="flex items-center gap-3 mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
-              <div className="w-10 h-10 rounded-xl bg-amber-500/20 text-amber-600 flex items-center justify-center font-bold">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">System Alerts</h3>
-                <p className="text-xs text-slate-500">Inventory and batch expiry notifications</p>
-              </div>
-            </div>
-
-            <div className="space-y-3 max-h-80 overflow-y-auto pr-1">
-              {medicines.filter(m => m.stock <= settings.lowStockThreshold).map(m => (
-                <div key={`low-${m.id}`} className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-xl flex items-start gap-3">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="text-xs font-bold text-amber-900 dark:text-amber-200">{m.name} is running low!</p>
-                    <p className="text-[11px] text-amber-700 dark:text-amber-400">Only {m.stock} units remaining in stock.</p>
-                  </div>
-                </div>
-              ))}
-
-              {medicines.filter(m => {
-                const exp = new Date(m.expiryDate);
-                const diffDays = Math.ceil((exp.getTime() - today.getTime()) / (1000 * 3600 * 24));
-                return diffDays <= 90 && diffDays >= 0;
-              }).map(m => (
-                <div key={`exp-${m.id}`} className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-xl flex items-start gap-3">
-                  <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="text-xs font-bold text-red-900 dark:text-red-200">{m.name} expiring soon!</p>
-                    <p className="text-[11px] text-red-700 dark:text-red-400">Batch {m.batchNo} expires on {m.expiryDate}.</p>
-                  </div>
-                </div>
-              ))}
-
-              {lowStockCount === 0 && expiredCount === 0 && (
-                <div className="text-center py-8 text-slate-400 text-xs">
-                  No active warnings or alerts. All inventory is optimal!
-                </div>
-              )}
-            </div>
-
-            <div className="mt-6 pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-end">
-              <button
-                onClick={() => setShowNotificationsModal(false)}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold"
-              >
-                Close
-              </button>
-            </div>
+      {/* Mobile Sidebar Overlay */}
+      {mobileSidebarOpen && (
+        <div className="fixed inset-0 z-50 flex md:hidden bg-slate-900/50 backdrop-blur-xs">
+          <div className="w-64 bg-slate-900 h-full flex flex-col shadow-2xl">
+            <Sidebar
+              currentModule={currentModule}
+              onSelectModule={(mod) => {
+                setCurrentModule(mod);
+                setMobileSidebarOpen(false);
+              }}
+              collapsed={false}
+              onToggleCollapse={() => setMobileSidebarOpen(false)}
+            />
           </div>
+          <div className="flex-1" onClick={() => setMobileSidebarOpen(false)} />
         </div>
       )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        <TopNav
+          notifications={notifications}
+          onMarkNotificationRead={handleMarkNotificationRead}
+          onSelectModule={setCurrentModule}
+          onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
+          activeModuleTitle={getModuleTitle(currentModule)}
+          adminUser={adminUser}
+          onSignOut={handleSignOut}
+          signOutBusy={signOutBusy}
+          signOutError={signOutError}
+        />
+
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+          {currentModule === 'dashboard' && (
+            <DashboardModule
+              stats={stats}
+              batches={medicineBatches}
+              movements={movements}
+              onNavigate={setCurrentModule}
+            />
+          )}
+          {currentModule === 'suppliers' && (
+            <SupplierManagementModule
+              suppliers={suppliers}
+              onUpdate={loadData}
+              onAuthExpired={handleAuthExpired}
+            />
+          )}
+          {currentModule === 'employees' && (
+            <EmployeeManagementModule
+              employees={employees}
+              suppliers={suppliers}
+              onUpdate={loadData}
+              onAuthExpired={handleAuthExpired}
+            />
+          )}
+          {(currentModule === 'medicines' || currentModule === 'inventory') && (
+            <MedicineInventoryModule
+              batches={medicineBatches}
+              suppliers={suppliers}
+              onUpdate={loadData}
+              onAuthExpired={handleAuthExpired}
+            />
+          )}
+          {currentModule === 'movements' && (
+            <StockMovementsModule
+              movements={movements}
+              batches={medicineBatches}
+              employees={employees}
+              onUpdate={loadData}
+              onAuthExpired={handleAuthExpired}
+            />
+          )}
+          {currentModule === 'reports' && (
+            <ReportsModule
+              batches={medicineBatches}
+              suppliers={suppliers}
+              employees={employees}
+              movements={movements}
+            />
+          )}
+        </main>
+      </div>
     </div>
   );
 }

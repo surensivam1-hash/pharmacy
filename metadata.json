@@ -1,6 +1,6 @@
 {
   "name": "Pharmacy Management System",
-  "description": "Professional Single Pharmacy Management System SaaS Frontend developed by EdGrow Tech (PVT) LTD",
+  "description": "Professional internal administration dashboard for single-pharmacy management, inventory, stock movements, suppliers, and employees.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
